@@ -2,14 +2,33 @@
 
 import { decryptSecret, encryptSecret, hmacB64, normalizeShop, safeEqual } from './lib.js';
 
-export const API_VERSION = '2025-10';
+export const API_VERSION = '2026-10';
+
+// Which app credentials to use for a shop. Public app by default; extra app records
+// (e.g. a custom-distribution app for one store) are listed in ATLAS_SHOPS.
+export function creds(env, shop) {
+  const list = String(env.EXTRA_APP_SHOPS || '')
+    .split(',')
+    .map((x) => x.trim().toLowerCase())
+    .filter(Boolean);
+  const s = String(shop || '').toLowerCase();
+  if (s && list.includes(s) && env.EXTRA_API_KEY && env.EXTRA_API_SECRET) {
+    return { key: env.EXTRA_API_KEY, secret: env.EXTRA_API_SECRET };
+  }
+  return { key: env.SHOPIFY_API_KEY, secret: env.SHOPIFY_API_SECRET };
+}
+
+export function appKeyFor(env, shop) {
+  return creds(env, shop).key;
+}
 
 export function authUrl(env, shop, state) {
   const params = new URLSearchParams({
-    client_id: env.SHOPIFY_API_KEY,
+    client_id: creds(env, shop).key,
     scope: env.SCOPES,
     redirect_uri: `${env.SHOPIFY_APP_URL}/auth/callback`,
     state,
+    expiring: '1',
   });
   return `https://${shop}/admin/oauth/authorize?${params.toString()}`;
 }
@@ -18,7 +37,7 @@ export async function exchangeCode(env, shop, code) {
   const res = await fetch(`https://${shop}/admin/oauth/access_token`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', accept: 'application/json' },
-    body: JSON.stringify({ client_id: env.SHOPIFY_API_KEY, client_secret: env.SHOPIFY_API_SECRET, code }),
+    body: JSON.stringify({ client_id: creds(env, shop).key, client_secret: creds(env, shop).secret, code, expiring: '1' }),
   });
   if (!res.ok) throw new Error(`token exchange failed ${res.status}: ${(await res.text()).slice(0, 300)}`);
   const data = await res.json();
@@ -26,24 +45,68 @@ export async function exchangeCode(env, shop, code) {
   return data;
 }
 
-export async function saveShop(env, shop, token, scope) {
-  const enc = await encryptSecret(token, env.ENCRYPTION_KEY);
+export async function saveShop(env, shop, tokenData, scope) {
+  const enc = await encryptSecret(tokenData.access_token, env.ENCRYPTION_KEY);
+  const refresh = tokenData.refresh_token ? await encryptSecret(tokenData.refresh_token, env.ENCRYPTION_KEY) : null;
+  const expiresAt = tokenData.expires_in ? Date.now() + Number(tokenData.expires_in) * 1000 : null;
   await env.DB.prepare(
-    `INSERT INTO shops (shop, access_token, scope, installed_at, uninstalled_at)
-     VALUES (?, ?, ?, ?, NULL)
-     ON CONFLICT(shop) DO UPDATE SET access_token = excluded.access_token, scope = excluded.scope, installed_at = excluded.installed_at, uninstalled_at = NULL`
+    `INSERT INTO shops (shop, access_token, refresh_token, expires_at, scope, installed_at, uninstalled_at)
+     VALUES (?, ?, ?, ?, ?, ?, NULL)
+     ON CONFLICT(shop) DO UPDATE SET access_token = excluded.access_token, refresh_token = excluded.refresh_token, expires_at = excluded.expires_at, scope = excluded.scope, installed_at = excluded.installed_at, uninstalled_at = NULL`
   )
-    .bind(shop, enc, scope || '', new Date().toISOString())
+    .bind(shop, enc, refresh, expiresAt, scope || '', new Date().toISOString())
     .run();
+}
+
+export async function refreshAccessToken(env, shop, row) {
+  if (!row || !row.refresh_token) return null;
+  const refresh = await decryptSecret(row.refresh_token, env.ENCRYPTION_KEY);
+  const res = await fetch(`https://${shop}/admin/oauth/access_token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ client_id: creds(env, shop).key, client_secret: creds(env, shop).secret, grant_type: 'refresh_token', refresh_token: refresh }),
+  });
+  if (!res.ok) return null;
+  const data = await res.json();
+  if (!data.access_token) return null;
+  await saveShop(env, shop, data, row.scope);
+  return data.access_token;
 }
 
 export async function getShop(env, shop) {
   return env.DB.prepare('SELECT * FROM shops WHERE shop = ? AND uninstalled_at IS NULL').bind(shop).first();
 }
 
+// Exchange an App Bridge session token for an expiring offline access token (recommended for embedded apps).
+export async function exchangeSessionToken(env, shop, sessionToken) {
+  const body = new URLSearchParams({
+    client_id: creds(env, shop).key,
+    client_secret: creds(env, shop).secret,
+    grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
+    subject_token: sessionToken,
+    subject_token_type: 'urn:ietf:params:oauth:token-type:id_token',
+    requested_token_type: 'urn:shopify:params:oauth:token-type:offline-access-token',
+    expiring: '1',
+  });
+  const res = await fetch(`https://${shop}/admin/oauth/access_token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+    body,
+  });
+  if (!res.ok) return { error: `${res.status}: ${(await res.text()).slice(0, 200)}` };
+  const data = await res.json();
+  if (!data.access_token) return { error: 'no_token', data };
+  await saveShop(env, shop, data, data.scope || '');
+  return { ok: true, expiresIn: data.expires_in };
+}
+
 export async function getToken(env, shop) {
   const row = await getShop(env, shop);
   if (!row) return null;
+  if (row.expires_at && Number(row.expires_at) - 120000 < Date.now()) {
+    const fresh = await refreshAccessToken(env, shop, row);
+    if (fresh) return fresh;
+  }
   return decryptSecret(row.access_token, env.ENCRYPTION_KEY);
 }
 
@@ -99,10 +162,17 @@ export async function registerWebhooks(env, shop) {
   return results;
 }
 
-export async function verifyWebhook(env, rawBody, hmacHeader) {
+export async function verifyWebhook(env, rawBody, hmacHeader, shop) {
   if (!hmacHeader) return false;
-  const digest = await hmacB64(env.SHOPIFY_API_SECRET, rawBody);
-  return safeEqual(digest, hmacHeader);
+  const digest = await hmacB64(creds(env, shop).secret, rawBody);
+  if (safeEqual(digest, hmacHeader)) return true;
+  // fall back to the other app's secret (webhook topic shop domain is authoritative for the body)
+  const alt = shop ? creds(env, '') : null;
+  if (alt) {
+    const d2 = await hmacB64(alt.secret, rawBody);
+    return safeEqual(d2, hmacHeader);
+  }
+  return false;
 }
 
 // ---------- store tools ----------
@@ -137,7 +207,20 @@ export async function searchProducts(env, shop, query, limit = 6) {
      }`,
     { q: q || null, n: Math.max(1, Math.min(10, limit)) }
   );
-  const nodes = (data.products.nodes || []).filter((p) => p.status === 'ACTIVE');
+  let nodes = (data.products.nodes || []).filter((p) => p.status === 'ACTIVE');
+  if (!nodes.length) {
+    const fallback = await adminGraphql(
+      env,
+      shop,
+      `query($n: Int!) {
+         products(first: $n, sortKey: TITLE) {
+           nodes { id title handle status featuredImage { url altText } priceRangeV2 { minVariantPrice { amount currencyCode } maxVariantPrice { amount currencyCode } } variants(first: 10) { nodes { id title availableForSale inventoryQuantity price sku } } description }
+         }
+       }`,
+      { n: Math.max(1, Math.min(10, limit)) }
+    );
+    nodes = (fallback.products.nodes || []).filter((p) => p.status === 'ACTIVE');
+  }
   return nodes.map((p) => shapeProduct(p, shop));
 }
 

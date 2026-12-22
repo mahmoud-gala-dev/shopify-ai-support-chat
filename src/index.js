@@ -3,8 +3,8 @@
 
 import ADMIN_HTML from './admin.html';
 import WIDGET_JS from './widget.txt';
-import { CORS, corsPreflight, hmacB64, html, js, json, nowIso, normalizeShop, randomId, rateLimit, safeEqual, uuid, verifySessionToken } from './lib.js';
-import { authUrl, exchangeCode, getShop, getToken, markUninstalled, registerWebhooks, saveShop, shopInfo, verifyWebhook } from './shopify.js';
+import { CORS, corsPreflight, decodeSessionShop, hmacB64, html, js, json, nowIso, normalizeShop, randomId, rateLimit, safeEqual, uuid, verifySessionToken } from './lib.js';
+import { authUrl, creds, exchangeCode, exchangeSessionToken, getShop, getToken, markUninstalled, registerWebhooks, saveShop, shopInfo, verifyWebhook } from './shopify.js';
 import { DEFAULT_SETTINGS, addKey, deleteKey, getSettings, listKeys, maskKey, saveSettings, setKeyActive } from './settings.js';
 import { geminiCall, listModels, runChat, synthesize, transcribe } from './gemini.js';
 
@@ -16,10 +16,28 @@ export default {
       if (request.method === 'OPTIONS') return corsPreflight(request);
 
       if (path === '/setup' && request.method === 'POST') return handleSetup(request, env);
+      if (path === '/debug-shop') {
+        if (!env.SETUP_TOKEN || !safeEqual(request.headers.get('x-setup-token') || '', env.SETUP_TOKEN)) return json({ error: 'forbidden' }, 403);
+        const shop = normalizeShop(url.searchParams.get('shop'));
+        const row = await getShop(env, shop);
+        const token = await getToken(env, shop);
+        const meta = { expires_at: row && row.expires_at, has_refresh: Boolean(row && row.refresh_token), installed_at: row && row.installed_at, scope: row && row.scope };
+        const r = await fetch(`https://${shop}/admin/api/2026-10/graphql.json`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-shopify-access-token': token },
+          body: JSON.stringify({ query: url.searchParams.get('q') || '{ shop { name currencyCode } products(first: 3) { nodes { title status } } }' }),
+        });
+        const ev = await env.DB.prepare("SELECT payload, at FROM events WHERE shop = ? AND type = 'token_exchange' ORDER BY at DESC LIMIT 1").bind(shop).first();
+        return json({ status: r.status, meta, lastExchange: ev, body: (await r.text()).slice(0, 300) });
+      }
       if (path === '/health') return json({ ok: true, app: env.APP_NAME || 'Atlas Chat', time: nowIso() });
       if (path === '/privacy') return html(privacyPage(env));
       if (path === '/install') return html(installPage(env, url));
-      if (path === '/widget.js') return js(WIDGET_JS);
+      if (path === '/demo') {
+        const shop = normalizeShop(url.searchParams.get('shop') || '');
+        return html(demoPage(env, shop));
+      }
+      if (path === '/widget.js') return js(WIDGET_JS, 200, { 'cache-control': 'public, max-age=60' });
       if (path === '/auth') return handleAuth(request, env, url);
       if (path === '/auth/callback') return handleCallback(request, env, url);
       if (path === '/webhooks') return handleWebhook(request, env);
@@ -52,6 +70,8 @@ async function handleSetup(request, env) {
     `CREATE INDEX IF NOT EXISTS idx_conv_shop ON conversations(shop, last_at)`,
     `CREATE TABLE IF NOT EXISTS rate (k TEXT PRIMARY KEY, window_start INTEGER NOT NULL, count INTEGER NOT NULL)`,
     `CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, shop TEXT, type TEXT, payload TEXT, at TEXT)`,
+    `ALTER TABLE shops ADD COLUMN refresh_token TEXT`,
+    `ALTER TABLE shops ADD COLUMN expires_at INTEGER`,
   ];
   const done = [];
   for (const stmt of stmts) {
@@ -72,7 +92,7 @@ async function handleAuth(request, env, url) {
   if (!shop) return html(errorPage('لينك غير صحيح', 'لازم تحدد اسم المتجر بشكل صحيح (مثال: mystore.myshopify.com).'), 400);
   const nonce = randomId(12);
   const ts = Date.now();
-  const sig = await hmacB64(env.SHOPIFY_API_SECRET, `${shop}:${nonce}:${ts}`);
+  const sig = await hmacB64(creds(env, shop).secret, `${shop}:${nonce}:${ts}`);
   const state = `${nonce}.${ts}.${sig}`;
   return Response.redirect(authUrl(env, shop, state), 302);
 }
@@ -84,13 +104,13 @@ async function handleCallback(request, env, url) {
   if (!shop || !code) return html(errorPage('طلب غير مكتمل', 'التركيب لم يكتمل. جرّب من جديد من صفحة التطبيق.'), 400);
 
   const [nonce, ts, sig] = state.split('.');
-  const expected = await hmacB64(env.SHOPIFY_API_SECRET, `${shop}:${nonce}:${ts}`);
+  const expected = await hmacB64(creds(env, shop).secret, `${shop}:${nonce}:${ts}`);
   if (!safeEqual(expected, sig || '') || Date.now() - Number(ts) > 10 * 60 * 1000) {
     return html(errorPage('انتهت صلاحية الطلب', 'افتح لينك التركيب من جديد.'), 400);
   }
 
   const token = await exchangeCode(env, shop, code);
-  await saveShop(env, shop, token.access_token, token.scope);
+  await saveShop(env, shop, token, token.scope);
   try {
     const info = await shopInfo(env, shop);
     await env.DB.prepare('UPDATE shops SET shop_name = ?, currency = ? WHERE shop = ?').bind(info.name, info.currencyCode, shop).run();
@@ -100,7 +120,7 @@ async function handleCallback(request, env, url) {
   } catch {}
   const host = url.searchParams.get('host') || '';
   const target = host
-    ? `https://admin.shopify.com/store/${shop.replace('.myshopify.com', '')}/apps/${env.SHOPIFY_API_KEY}`
+    ? `https://admin.shopify.com/store/${shop.replace('.myshopify.com', '')}/apps/${creds(env, shop).key}`
     : `/?shop=${shop}`;
   return Response.redirect(target, 302);
 }
@@ -112,14 +132,14 @@ async function handleAppHome(request, env, url) {
   if (!shop) return html(installPage(env, url));
   const row = await getShop(env, shop);
   if (!row) return Response.redirect(`/auth?shop=${shop}`, 302);
-  return html(ADMIN_HTML.replace(/__API_KEY__/g, env.SHOPIFY_API_KEY || '').replace(/__SHOP__/g, shop));
+  return html(ADMIN_HTML.replace(/__API_KEY__/g, creds(env, shop).key || '').replace(/__SHOP__/g, shop));
 }
 
 // ---------- webhooks ----------
 
 async function handleWebhook(request, env) {
   const raw = await request.text();
-  const ok = await verifyWebhook(env, raw, request.headers.get('x-shopify-hmac-sha256'));
+  const ok = await verifyWebhook(env, raw, request.headers.get('x-shopify-hmac-sha256'), normalizeShop(request.headers.get('x-shopify-shop-domain')));
   if (!ok) return new Response('unauthorized', { status: 401 });
   const shop = normalizeShop(request.headers.get('x-shopify-shop-domain'));
   const topic = request.headers.get('x-shopify-topic') || '';
@@ -143,9 +163,24 @@ async function handleWebhook(request, env) {
 async function adminShop(request, env) {
   const auth = request.headers.get('authorization') || '';
   const token = auth.replace(/^Bearer\s+/i, '');
-  const verified = await verifySessionToken(token, env.SHOPIFY_API_SECRET, env.SHOPIFY_API_KEY);
+  const tokenShop = decodeSessionShop(token);
+  const c = creds(env, tokenShop);
+  const verified = await verifySessionToken(token, c.secret, c.key);
   if (!verified || !verified.shop) return null;
-  return verified.shop;
+  const shop = verified.shop;
+  try {
+    const row = await getShop(env, shop);
+    const stale = !row || !row.expires_at || Number(row.expires_at) - 120000 < Date.now();
+    if (stale) {
+      const res = await exchangeSessionToken(env, shop, token);
+      await env.DB.prepare('INSERT INTO events (id, shop, type, payload, at) VALUES (?, ?, ?, ?, ?)')
+        .bind(uuid(), shop, 'token_exchange', JSON.stringify(res).slice(0, 400), nowIso())
+        .run();
+    }
+  } catch (e) {
+    console.log('token exchange error', String(e).slice(0, 200));
+  }
+  return shop;
 }
 
 async function handleAdmin(request, env, url) {
@@ -220,6 +255,42 @@ async function handleAdmin(request, env, url) {
       const text = (((res.data.candidates || [])[0] || {}).content || {}).parts.map((p) => p.text).join(' ');
       return json({ ok: true, sample: text, keyLabel: res.keyLabel });
     }
+  }
+
+  if (path === 'install-widget' && method === 'POST') {
+    // Dev/test helper: inject the widget script into the live theme (theme app extension is the production path).
+    const token = await getToken(env, shop);
+    if (!token) return json({ ok: false, error: 'no_token' }, 400);
+    const gql = async (query, variables) => {
+      const r = await fetch(`https://${shop}/admin/api/2026-10/graphql.json`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-shopify-access-token': token },
+        body: JSON.stringify({ query, variables }),
+      });
+      const d = await r.json();
+      if (d.errors) throw new Error(JSON.stringify(d.errors).slice(0, 200));
+      return d.data;
+    };
+    const themes = await gql(`query { themes(first: 10) { nodes { id name role } } }`);
+    const main = (themes.themes.nodes || []).find((t) => t.role === 'MAIN');
+    if (!main) return json({ ok: false, error: 'no_main_theme' }, 400);
+    const themeId = main.id;
+    const snippet = `<script src="${env.SHOPIFY_APP_URL}/widget.js" data-shop="{{ shop.permanent_domain }}" defer></script>`;
+    await gql(`mutation($id: ID!, $files: [OnlineStoreThemeFilesUpsertFileInput!]!) {
+        themeFilesUpsert(themeId: $id, files: $files) { upsertedThemeFiles { filename } userErrors { field message } }
+      }`, { id: themeId, files: [{ filename: 'snippets/atlas-chat-widget.liquid', body: { type: 'TEXT', value: snippet } }] });
+    const layout = await gql(`query($id: ID!) { theme(id: $id) { files(filenames: ["layout/theme.liquid"], first: 1) { nodes { filename body { ... on OnlineStoreThemeFileBodyText { content } } } } } }`, { id: themeId });
+    const node = ((layout.theme.files.nodes || [])[0]);
+    let content = node && node.body && node.body.content ? node.body.content : '';
+    if (!content) return json({ ok: false, error: 'layout_missing' }, 400);
+    if (!content.includes('atlas-chat-widget')) {
+      if (content.includes('</body>')) content = content.replace('</body>', `{% render 'atlas-chat-widget' %}\n</body>`);
+      else content = content + `\n{% render 'atlas-chat-widget' %}`;
+      await gql(`mutation($id: ID!, $files: [OnlineStoreThemeFilesUpsertFileInput!]!) {
+          themeFilesUpsert(themeId: $id, files: $files) { upsertedThemeFiles { filename } userErrors { field message } }
+        }`, { id: themeId, files: [{ filename: 'layout/theme.liquid', body: { type: 'TEXT', value: content } }] });
+    }
+    return json({ ok: true, theme: main.name });
   }
 
   if (path === 'models' && method === 'POST') {
@@ -350,6 +421,31 @@ function installPage(env, url) {
   </form>
   <small>بالتركيب أنت بتوافق على إن التطبيق يقرأ المنتجات والطلبات اللازمة للرد على عملائك، وبيانات الإعدادات بتتخزن لكل متجر لوحده.</small>
   </div></body></html>`;
+}
+
+function demoPage(env, shop) {
+  return `<!doctype html><html dir="rtl" lang="ar"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>معاينة الويدجت</title>
+  <style>body{margin:0;font-family:"Alexandria","Cairo",system-ui,sans-serif;background:#f4f6fb;color:#101a2c}
+  .nav{display:flex;gap:18px;align-items:center;padding:16px 28px;background:#fff;border-bottom:1px solid #e6ecf6}
+  .nav b{font-size:18px}.nav span{color:#5b6b85;font-size:13px}
+  .hero{padding:48px 28px;background:linear-gradient(135deg,#e8f0ff,#f9fbff)}
+  .hero h1{margin:0 0 8px;font-size:30px}.hero p{margin:0;color:#5b6b85}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:16px;padding:28px}
+  .card{background:#fff;border:1px solid #e6ecf6;border-radius:16px;padding:14px}
+  .card h3{font-size:14px;margin:0 0 6px}.card p{margin:0;color:#5b6b85;font-size:13px}
+  .note{max-width:760px;margin:0 28px 40px;background:#fff7e8;border:1px solid #f5d9a8;color:#7a4a05;padding:12px 14px;border-radius:12px;font-size:13px;line-height:1.8}
+  </style></head><body>
+  <div class="nav"><b>Atlas Chat</b><span>صفحة معاينة للويدجت — بتستخدم نفس السكريبت اللي بيتركب على الثيم</span></div>
+  <div class="hero"><h1>معاينة زر الشات</h1><p>الزر تحت. دوس عليه واسأل عن منتج أو سعر — الردود من بيانات المتجر الحقيقية.</p></div>
+  <div class="grid">
+    <div class="card"><h3>منتجات المتجر</h3><p>بحث وأسعار ومخزون من Shopify Admin API</p></div>
+    <div class="card"><h3>سلة وطلب</h3><p>إضافة للسلة + لينك الدفع، وحالة الطلب برقم الطلب</p></div>
+    <div class="card"><h3>صوت</h3><p>تسجيل صوت العميل + رد صوتي من Gemini</p></div>
+  </div>
+  <div class="note">صفحة معاينة للاختبار. المتجر: <code>${shop || 'غير محدد'}</code></div>
+  <script src="/widget.js?v=4" data-shop="${shop || ''}" data-atlas-chat defer></script>
+  </body></html>`;
 }
 
 function privacyPage(env) {

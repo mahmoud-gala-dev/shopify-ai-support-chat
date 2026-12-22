@@ -132,6 +132,17 @@ export function shopFromRequest(url, body) {
 }
 
 // Verify a Shopify App Bridge session token (JWT, HS256, signed with the app secret).
+export function decodeSessionShop(token) {
+  try {
+    const parts = String(token || '').split('.');
+    if (parts.length !== 3) return null;
+    const payload = JSON.parse(dec.decode(fromB64Url(parts[1])));
+    return payload.dest ? String(payload.dest).replace(/^https:\/\//, '').toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function verifySessionToken(token, secret, clientId) {
   if (!token) return null;
   const parts = String(token).split('.');

@@ -65,6 +65,7 @@
   .ac-msg.user { justify-content: flex-start; }
   .ac-msg.bot { justify-content: flex-end; }
   .ac-bubble { max-width: 82%; padding: 11px 14px; border-radius: 16px; font-size: 14px; line-height: 1.75; white-space: pre-wrap; word-break: break-word; }
+  .ac-bubble .ac-l { display: block; unicode-bidi: plaintext; text-align: start; }
   .ac-msg.bot .ac-bubble { background: #fff; color: #101a2c; border: 1px solid #e5ebf6; border-bottom-right-radius: 6px; box-shadow: 0 4px 14px rgba(16,26,44,.05); }
   .ac-msg.user .ac-bubble { background: var(--ac-primary); color: #fff; border-bottom-left-radius: 6px; }
   .ac-sugg { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 14px; }
@@ -104,6 +105,7 @@
   fab.setAttribute('aria-label', 'افتح المحادثة');
   fab.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9 9 0 0 1-4-.9L3 21l1.9-4.6A8.4 8.4 0 0 1 12 3a8.4 8.4 0 0 1 9 8.5z"/></svg><span class="ac-fab-label">تحدث معنا</span>';
   wrap.appendChild(fab);
+  fab.addEventListener('click', toggle);
 
   var panel = document.createElement('div');
   panel.className = 'ac-panel';
@@ -115,6 +117,22 @@
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
     });
+  }
+
+  function fmt(s) {
+    var t = esc(s);
+    t = t.replace(/([A-Za-z][A-Za-z0-9'&.\-]*(?: [A-Za-z0-9'&.\-]+)*)/g, function (m, _p, off, whole) {
+      var before = whole.charAt(off - 1), after = whole.charAt(off + m.length);
+      if (before === '&' && after === ';') return m;
+      if (!/[A-Za-z]{2,}/.test(m)) return m;
+      return '<bdi dir="ltr">' + m + '</bdi>';
+    });
+    t = t.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    t = t.replace(/(^|\n)\s*[-*]\s+/g, '$1• ');
+    t = t.replace(/(^|\n)\s*#{1,6}\s*/g, '$1');
+    return t.split('\n').map(function (line) {
+      return '<span class="ac-l">' + (line || '&nbsp;') + '</span>';
+    }).join('');
   }
 
   function money(p) {
@@ -165,7 +183,7 @@
     var c = state.config || {};
     var out = '';
     if (!state.messages.length) {
-      out += '<div class="ac-msg bot"><div class="ac-bubble">' + esc((c.welcome || 'أهلاً بيك 👋 كيف نساعدك؟')) + '</div></div>';
+      out += '<div class="ac-msg bot"><div class="ac-bubble">' + fmt((c.welcome || 'أهلاً بيك 👋 كيف نساعدك؟')) + '</div></div>';
       if (c.suggestions && c.suggestions.length) {
         out += '<div class="ac-sugg">';
         c.suggestions.forEach(function (s, i) { out += '<button class="ac-chip" data-sugg="' + i + '">' + esc(s) + '</button>'; });
@@ -176,7 +194,7 @@
       if (m.role === 'user') {
         out += '<div class="ac-msg user"><div class="ac-bubble">' + esc(m.content) + '</div></div>';
       } else {
-        out += '<div class="ac-msg bot"><div class="ac-bubble">' + esc(m.content).replace(/\n/g, '<br>') + '</div></div>';
+        out += '<div class="ac-msg bot"><div class="ac-bubble">' + fmt(m.content) + '</div></div>';
         if (m.products && m.products.length) {
           m.products.slice(0, 4).forEach(function (p) {
             var v = (p.variants || []).filter(function (x) { return x.available; })[0] || (p.variants || [])[0];

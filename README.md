@@ -45,3 +45,30 @@ wrangler deploy
 
 - مفاتيح Gemini بتتخزن مشفرة AES-256-GCM لكل متجر، وبتتبدل تلقائيًا لو مفتاح فشل أو خلصت حصته.
 - عند إلغاء التركيب بنمسح المفاتيح والإعدادات، وبنستجيب لـ GDPR webhooks.
+
+## نسخة تانية لمتجر واحد (Custom distribution)
+
+التطبيق العام مش بيتثبت على متجر حقيقي قبل المراجعة. لمتجر واحد بعينه (زي أطلس) بنعمل app record تاني بتوزيع **Custom distribution**، ونفس الـWorker يخدم الاتنين:
+
+```toml
+[vars]
+EXTRA_API_KEY   = "<client id للتطبيق التاني>"
+EXTRA_APP_SHOPS = "atlas-eg.myshopify.com"
+```
+
+```bash
+wrangler secret put EXTRA_API_SECRET   # client secret للتطبيق التاني
+wrangler deploy
+```
+
+- `EXTRA_APP_SHOPS` قائمة متاجر مفصولة بفواصل. أي متجر فيها بيستخدم `EXTRA_*`، والباقي بيستخدم `SHOPIFY_API_KEY` / `SHOPIFY_API_SECRET`.
+- التوزيع Custom بيتظبط من Dev Dashboard ← التطبيق ← Distribution. الاختيار ده **مش بيتغير بعد التأكيد**، ولازم حساب الشريك يكون متحقق (identity verified) قبل ما يتفعّل.
+- التطبيق التاني لازم يطلب `read_themes,write_themes` عشان تقدر تحقن سطر الويدجت في الثيم من غير Shopify CLI.
+
+### تفعيل الزر على الثيم بدون theme app extension
+
+لو التطبيق مش منشور كـ theme app extension (أو مفيش Shopify CLI)، استخدم endpoint الأدمن `POST /api/admin/install-widget`:
+
+- بياخد الثيم الرئيسي، بيكتب `snippets/atlas-chat-widget.liquid` فيه `<script src="<worker>/widget.js" data-shop="{{ shop.permanent_domain }}" defer></script>`، وبيضيف `{% render 'atlas-chat-widget' %}` قبل `</body>` في `layout/theme.liquid`.
+- محتاج سكوب `read_themes` + `write_themes`.
+- آمن يتنفذ أكتر من مرة: بيتحقق إن السطر مش موجود قبل ما يضيفه.
