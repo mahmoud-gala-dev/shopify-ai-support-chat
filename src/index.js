@@ -319,7 +319,14 @@ async function handleChat(request, env) {
   if (!messages.length) return json({ error: 'empty' }, 400);
   const res = await runChat(env, shop, settings, messages, body.sessionId || '');
   if (res.error === 'no_keys') return json({ error: 'not_configured', message: 'المساعد لسه مش متظبط من لوحة التحكم.' }, 200);
-  if (res.error) return json({ error: res.error, detail: res.detail }, 200);
+  if (res.error) {
+    try {
+      await env.DB.prepare('INSERT INTO events (id, shop, type, payload, at) VALUES (?, ?, ?, ?, ?)')
+        .bind(uuid(), shop, 'chat_error', JSON.stringify({ error: res.error, detail: res.detail }).slice(0, 1500), nowIso())
+        .run();
+    } catch {}
+    return json({ error: 'unavailable', message: 'معلش، المساعد مش متاح دلوقتي. جرّب تاني بعد شوية أو اكتب لنا على الواتساب وهنرد عليك.' }, 200);
+  }
 
   try {
     const sid = String(body.sessionId || '').slice(0, 60) || 'anon';
