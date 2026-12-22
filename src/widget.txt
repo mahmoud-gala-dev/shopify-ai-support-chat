@@ -1,0 +1,373 @@
+/* Atlas Chat storefront widget — RTL Arabic AI customer service chat. */
+(function () {
+  'use strict';
+  if (window.__atlasChatLoaded) return;
+  window.__atlasChatLoaded = true;
+
+  var script = document.currentScript || (function () {
+    var all = document.querySelectorAll('script[data-atlas-chat]');
+    return all[all.length - 1];
+  })();
+  var BASE = script ? new URL(script.src).origin : '';
+  var SHOP = (script && script.getAttribute('data-shop')) || (window.Shopify && window.Shopify.shop) || '';
+  if (!SHOP) return;
+
+  var state = {
+    open: false,
+    config: null,
+    messages: [],
+    sending: false,
+    voiceOn: false,
+    recording: false,
+    mediaRecorder: null,
+    chunks: [],
+    audio: null,
+  };
+
+  var SESSION_KEY = 'atlas_chat_session_' + SHOP;
+  var sessionId = localStorage.getItem(SESSION_KEY);
+  if (!sessionId) {
+    sessionId = 's_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    localStorage.setItem(SESSION_KEY, sessionId);
+  }
+
+  var host = document.createElement('div');
+  host.setAttribute('data-atlas-chat-root', '');
+  host.style.all = 'initial';
+  document.body.appendChild(host);
+  var root = host.attachShadow ? host.attachShadow({ mode: 'open' }) : host;
+
+  var css = document.createElement('style');
+  css.textContent = `
+  :host, * { box-sizing: border-box; }
+  .ac-wrap { position: fixed; bottom: 20px; left: 20px; z-index: 2147483000; font-family: "Alexandria","Cairo",system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif; direction: rtl; }
+  .ac-wrap.right { left: auto; right: 20px; }
+  .ac-fab { display: flex; align-items: center; gap: 10px; padding: 14px 18px; border: 0; border-radius: 999px; cursor: pointer; color: #fff;
+    background: var(--ac-primary); box-shadow: 0 12px 30px rgba(12,24,48,.28); font-size: 15px; font-weight: 600; transition: transform .18s ease, box-shadow .18s ease; }
+  .ac-fab:hover { transform: translateY(-2px); box-shadow: 0 16px 36px rgba(12,24,48,.34); }
+  .ac-fab svg { width: 22px; height: 22px; flex: none; }
+  .ac-fab .ac-pulse { position: absolute; inset: 0; border-radius: 999px; box-shadow: 0 0 0 0 rgba(59,130,246,.55); animation: ac-pulse 2.4s infinite; }
+  @keyframes ac-pulse { 0% { box-shadow: 0 0 0 0 rgba(59,130,246,.45);} 70% { box-shadow: 0 0 0 16px rgba(59,130,246,0);} 100% { box-shadow: 0 0 0 0 rgba(59,130,246,0);} }
+  .ac-panel { position: absolute; bottom: 76px; left: 0; width: 380px; max-width: calc(100vw - 32px); height: 560px; max-height: calc(100vh - 120px);
+    background: #fff; border-radius: 22px; box-shadow: 0 30px 70px rgba(9,18,38,.28); display: none; flex-direction: column; overflow: hidden;
+    border: 1px solid rgba(15,30,60,.08); }
+  .ac-wrap.right .ac-panel { left: auto; right: 0; }
+  .ac-panel.open { display: flex; animation: ac-in .22s ease; }
+  @keyframes ac-in { from { opacity: 0; transform: translateY(12px);} to { opacity: 1; transform: none;} }
+  .ac-head { padding: 16px 18px; color: #fff; background: var(--ac-accent); display: flex; align-items: center; gap: 12px; }
+  .ac-avatar { width: 38px; height: 38px; border-radius: 12px; background: rgba(255,255,255,.16); display: grid; place-items: center; font-size: 18px; }
+  .ac-head-txt { flex: 1; min-width: 0; }
+  .ac-head-txt b { display: block; font-size: 15px; }
+  .ac-head-txt span { display: block; font-size: 12px; opacity: .8; margin-top: 2px; }
+  .ac-head button { background: rgba(255,255,255,.14); border: 0; color: #fff; width: 32px; height: 32px; border-radius: 10px; cursor: pointer; font-size: 15px; }
+  .ac-body { flex: 1; overflow-y: auto; padding: 16px; background: linear-gradient(180deg,#f7f9ff,#fff 40%); }
+  .ac-msg { display: flex; margin-bottom: 12px; }
+  .ac-msg.user { justify-content: flex-start; }
+  .ac-msg.bot { justify-content: flex-end; }
+  .ac-bubble { max-width: 82%; padding: 11px 14px; border-radius: 16px; font-size: 14px; line-height: 1.75; white-space: pre-wrap; word-break: break-word; }
+  .ac-msg.bot .ac-bubble { background: #fff; color: #101a2c; border: 1px solid #e5ebf6; border-bottom-right-radius: 6px; box-shadow: 0 4px 14px rgba(16,26,44,.05); }
+  .ac-msg.user .ac-bubble { background: var(--ac-primary); color: #fff; border-bottom-left-radius: 6px; }
+  .ac-sugg { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 14px; }
+  .ac-chip { background: #fff; border: 1px solid #dbe4f4; color: #1e3a67; border-radius: 999px; padding: 8px 12px; font-size: 12.5px; cursor: pointer; font-family: inherit; }
+  .ac-chip:hover { border-color: var(--ac-primary); color: var(--ac-primary); }
+  .ac-card { background: #fff; border: 1px solid #e5ebf6; border-radius: 14px; padding: 10px; margin-top: 10px; display: flex; gap: 10px; align-items: center; }
+  .ac-card img { width: 54px; height: 54px; border-radius: 10px; object-fit: cover; background: #f0f3fa; }
+  .ac-card .ac-info { flex: 1; min-width: 0; }
+  .ac-card b { display: block; font-size: 13px; color: #101a2c; }
+  .ac-card span { font-size: 12px; color: #5b6b85; }
+  .ac-card button { border: 0; border-radius: 10px; background: var(--ac-primary); color: #fff; padding: 8px 10px; font-size: 12px; cursor: pointer; font-family: inherit; }
+  .ac-cta { display: inline-flex; align-items: center; gap: 6px; margin-top: 10px; background: #0f9d58; color: #fff; text-decoration: none; padding: 10px 14px; border-radius: 12px; font-size: 13px; font-weight: 600; }
+  .ac-foot { padding: 12px; border-top: 1px solid #eef2fa; background: #fff; }
+  .ac-form { display: flex; align-items: flex-end; gap: 8px; }
+  .ac-input { flex: 1; resize: none; max-height: 96px; min-height: 42px; padding: 11px 12px; border-radius: 14px; border: 1px solid #dbe4f4; font-family: inherit; font-size: 14px; line-height: 1.5; outline: none; }
+  .ac-input:focus { border-color: var(--ac-primary); }
+  .ac-icon-btn { width: 42px; height: 42px; border-radius: 14px; border: 0; cursor: pointer; display: grid; place-items: center; background: #eef2fa; color: #22304a; }
+  .ac-icon-btn.send { background: var(--ac-primary); color: #fff; }
+  .ac-icon-btn.rec { background: #ffe9ea; color: #d92d20; animation: ac-rec 1.2s infinite; }
+  @keyframes ac-rec { 50% { background: #ffd3d6; } }
+  .ac-icon-btn:disabled { opacity: .5; cursor: default; }
+  .ac-foot small { display: block; text-align: center; color: #8b98ad; font-size: 10.5px; margin-top: 8px; }
+  .ac-typing { display: inline-flex; gap: 4px; padding: 12px 14px; background: #fff; border: 1px solid #e5ebf6; border-radius: 16px; }
+  .ac-typing i { width: 6px; height: 6px; border-radius: 50%; background: #9db0cc; animation: ac-b 1s infinite; }
+  .ac-typing i:nth-child(2) { animation-delay: .15s; } .ac-typing i:nth-child(3) { animation-delay: .3s; }
+  @keyframes ac-b { 0%,80%,100% { transform: translateY(0); opacity: .5;} 40% { transform: translateY(-4px); opacity: 1;} }
+  @media (max-width: 480px) { .ac-panel { width: calc(100vw - 24px); height: calc(100vh - 110px); bottom: 70px; } .ac-wrap { bottom: 14px; left: 12px; } .ac-wrap.right { right: 12px; } }
+  `;
+  root.appendChild(css);
+
+  var wrap = document.createElement('div');
+  wrap.className = 'ac-wrap';
+  root.appendChild(wrap);
+
+  var fab = document.createElement('button');
+  fab.className = 'ac-fab';
+  fab.setAttribute('aria-label', 'افتح المحادثة');
+  fab.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9 9 0 0 1-4-.9L3 21l1.9-4.6A8.4 8.4 0 0 1 12 3a8.4 8.4 0 0 1 9 8.5z"/></svg><span class="ac-fab-label">تحدث معنا</span>';
+  wrap.appendChild(fab);
+
+  var panel = document.createElement('div');
+  panel.className = 'ac-panel';
+  panel.setAttribute('role', 'dialog');
+  panel.setAttribute('aria-label', 'محادثة خدمة العملاء');
+  wrap.appendChild(panel);
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function money(p) {
+    if (!p || p.amount == null) return '';
+    var n = Number(p.amount);
+    var cur = p.currency || (state.config && state.config.currency) || '';
+    return (isFinite(n) ? n.toLocaleString('ar-EG', { maximumFractionDigits: 2 }) : p.amount) + ' ' + (cur === 'EGP' ? 'ج.م' : cur);
+  }
+
+  function render() {
+    var c = state.config || {};
+    var html = '' +
+      '<div class="ac-head">' +
+        '<div class="ac-avatar">🤖</div>' +
+        '<div class="ac-head-txt"><b>' + esc(c.assistantName || 'مساعد المتجر') + '</b><span>' + esc(c.storeName || '') + ' • يرد فورًا</span></div>' +
+        (c.voice ? '<button data-act="voice" title="الصوت" aria-label="تشغيل أو إيقاف الصوت">' + (state.voiceOn ? '🔊' : '🔈') + '</button>' : '') +
+        '<button data-act="close" aria-label="إغلاق">✕</button>' +
+      '</div>' +
+      '<div class="ac-body" id="ac-body"></div>' +
+      '<div class="ac-foot"><form class="ac-form">' +
+        '<button type="button" class="ac-icon-btn" data-act="mic" aria-label="تسجيل صوتي">🎤</button>' +
+        '<textarea class="ac-input" rows="1" placeholder="اكتب سؤالك هنا..." aria-label="رسالتك"></textarea>' +
+        '<button type="submit" class="ac-icon-btn send" aria-label="إرسال">➤</button>' +
+      '</form>' + (c.branding === false ? '' : '<small>مدعوم بالذكاء الاصطناعي • Gemini</small>') + '</div>';
+    panel.innerHTML = html;
+    panel.querySelector('[data-act="close"]').addEventListener('click', toggle);
+    var mic = panel.querySelector('[data-act="mic"]');
+    if (mic) mic.addEventListener('click', toggleRecording);
+    var voiceBtn = panel.querySelector('[data-act="voice"]');
+    if (voiceBtn) voiceBtn.addEventListener('click', function () { state.voiceOn = !state.voiceOn; render(); });
+    var form = panel.querySelector('form');
+    form.addEventListener('submit', function (e) { e.preventDefault(); send(); });
+    var input = panel.querySelector('.ac-input');
+    input.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+    });
+    input.addEventListener('input', function () {
+      input.style.height = 'auto';
+      input.style.height = Math.min(96, input.scrollHeight) + 'px';
+    });
+    paintMessages();
+    if (state.open) setTimeout(function () { input.focus(); }, 120);
+  }
+
+  function paintMessages() {
+    var body = panel.querySelector('#ac-body');
+    if (!body) return;
+    var c = state.config || {};
+    var out = '';
+    if (!state.messages.length) {
+      out += '<div class="ac-msg bot"><div class="ac-bubble">' + esc((c.welcome || 'أهلاً بيك 👋 كيف نساعدك؟')) + '</div></div>';
+      if (c.suggestions && c.suggestions.length) {
+        out += '<div class="ac-sugg">';
+        c.suggestions.forEach(function (s, i) { out += '<button class="ac-chip" data-sugg="' + i + '">' + esc(s) + '</button>'; });
+        out += '</div>';
+      }
+    }
+    state.messages.forEach(function (m) {
+      if (m.role === 'user') {
+        out += '<div class="ac-msg user"><div class="ac-bubble">' + esc(m.content) + '</div></div>';
+      } else {
+        out += '<div class="ac-msg bot"><div class="ac-bubble">' + esc(m.content).replace(/\n/g, '<br>') + '</div></div>';
+        if (m.products && m.products.length) {
+          m.products.slice(0, 4).forEach(function (p) {
+            var v = (p.variants || []).filter(function (x) { return x.available; })[0] || (p.variants || [])[0];
+            out += '<div class="ac-card">' +
+              (p.image ? '<img src="' + esc(p.image) + '" alt="' + esc(p.title) + '" loading="lazy">' : '') +
+              '<div class="ac-info"><b>' + esc(p.title) + '</b><span>' + money(p.price) + (p.inStock ? '' : ' • غير متاح') + '</span></div>' +
+              (v && v.variantId ? '<button data-add="' + esc(v.variantId) + '" data-title="' + esc(p.title) + '">أضف للسلة</button>' : '') +
+              '</div>';
+          });
+        }
+        if (m.cart) {
+          out += '<a class="ac-cta" href="' + esc(m.cart.url) + '">🛒 اذهب للسلة وإتمام الطلب</a>';
+        }
+      }
+    });
+    if (state.sending) out += '<div class="ac-msg bot"><div class="ac-typing"><i></i><i></i><i></i></div></div>';
+    body.innerHTML = out;
+    body.querySelectorAll('[data-sugg]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var s = state.config.suggestions[Number(btn.getAttribute('data-sugg'))];
+        state.messages.push({ role: 'user', content: s });
+        paintMessages();
+        ask();
+      });
+    });
+    body.querySelectorAll('[data-add]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        addToCart(btn.getAttribute('data-add'), btn.getAttribute('data-title'));
+      });
+    });
+    body.scrollTop = body.scrollHeight;
+  }
+
+  function toggle() {
+    state.open = !state.open;
+    panel.classList.toggle('open', state.open);
+    fab.querySelector('.ac-fab-label').style.display = state.open ? 'none' : '';
+    if (state.open) {
+      state.messages.length ? paintMessages() : paintMessages();
+      var input = panel.querySelector('.ac-input');
+      if (input) setTimeout(function () { input.focus(); }, 80);
+    }
+  }
+
+  function send() {
+    var input = panel.querySelector('.ac-input');
+    if (!input || state.sending) return;
+    var text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+    input.style.height = 'auto';
+    state.messages.push({ role: 'user', content: text });
+    paintMessages();
+    ask();
+  }
+
+  function ask() {
+    state.sending = true;
+    paintMessages();
+    fetch(BASE + '/api/chat', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ shop: SHOP, sessionId: sessionId, messages: state.messages.map(function (m) { return { role: m.role, content: m.content }; }) }),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        state.sending = false;
+        var reply = data.reply || data.message || 'معلش، حصلت مشكلة مؤقتة. جرّب تاني أو اكتب لنا على الواتساب.';
+        state.messages.push({ role: 'assistant', content: reply, products: data.products || [], cart: data.cart || null });
+        paintMessages();
+        if (state.voiceOn) speak(reply);
+      })
+      .catch(function () {
+        state.sending = false;
+        state.messages.push({ role: 'assistant', content: 'معلش، الاتصال ضاع. جرّب تاني.' });
+        paintMessages();
+      });
+  }
+
+  function addToCart(variantId, title) {
+    fetch(BASE + '/api/chat', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        shop: SHOP,
+        sessionId: sessionId,
+        messages: [{ role: 'user', content: 'أضف المنتج ده للسلة: ' + title + ' (variant ' + variantId + ') وادّيني لينك السلة.' }],
+      }),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        state.messages.push({ role: 'assistant', content: data.reply || 'تمت الإضافة للسلة.', products: data.products || [], cart: data.cart || null });
+        paintMessages();
+      })
+      .catch(function () {});
+  }
+
+  function speak(text) {
+    fetch(BASE + '/api/tts', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ shop: SHOP, text: text }),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (!data.audio) {
+          fallbackSpeak(text);
+          return;
+        }
+        if (state.audio) { try { state.audio.pause(); } catch (e) {} }
+        state.audio = new Audio('data:' + (data.mime || 'audio/wav') + ';base64,' + data.audio);
+        state.audio.play().catch(function () { fallbackSpeak(text); });
+      })
+      .catch(function () { fallbackSpeak(text); });
+  }
+
+  function fallbackSpeak(text) {
+    if (!('speechSynthesis' in window)) return;
+    var u = new SpeechSynthesisUtterance(text);
+    u.lang = 'ar-EG';
+    speechSynthesis.cancel();
+    speechSynthesis.speak(u);
+  }
+
+  function toggleRecording() {
+    var mic = panel.querySelector('[data-act="mic"]');
+    if (state.recording) {
+      if (state.mediaRecorder && state.mediaRecorder.state !== 'inactive') state.mediaRecorder.stop();
+      return;
+    }
+    if (!navigator.mediaDevices || !window.MediaRecorder) {
+      alert('المتصفح ده مش بيدعم التسجيل الصوتي.');
+      return;
+    }
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      state.chunks = [];
+      state.mediaRecorder = new MediaRecorder(stream);
+      state.recording = true;
+      if (mic) { mic.classList.add('rec'); mic.textContent = '⏹'; }
+      state.mediaRecorder.ondataavailable = function (e) { if (e.data.size) state.chunks.push(e.data); };
+      state.mediaRecorder.onstop = function () {
+        state.recording = false;
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        if (mic) { mic.classList.remove('rec'); mic.textContent = '🎤'; }
+        var blob = new Blob(state.chunks, { type: state.chunks[0] ? state.chunks[0].type : 'audio/webm' });
+        transcribe(blob);
+      };
+      state.mediaRecorder.start();
+    }).catch(function () { alert('محتاج إذن الميكروفون.'); });
+  }
+
+  function transcribe(blob) {
+    var reader = new FileReader();
+    reader.onload = function () {
+      var b64 = String(reader.result).split(',')[1] || '';
+      state.sending = true;
+      paintMessages();
+      fetch(BASE + '/api/stt', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ shop: SHOP, audio: b64, mime: blob.type || 'audio/webm' }),
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          state.sending = false;
+          var text = (data.text || '').trim();
+          if (!text) { paintMessages(); return; }
+          var input = panel.querySelector('.ac-input');
+          if (input) input.value = text;
+          paintMessages();
+          send();
+        })
+        .catch(function () { state.sending = false; paintMessages(); });
+    };
+    reader.readAsDataURL(blob);
+  }
+
+  fetch(BASE + '/api/bootstrap?shop=' + encodeURIComponent(SHOP))
+    .then(function (r) { return r.json(); })
+    .then(function (cfg) {
+      if (!cfg || cfg.enabled === false) { host.remove(); return; }
+      state.config = cfg;
+      state.voiceOn = !!cfg.autoPlayVoice;
+      var primary = cfg.primaryColor || '#1f6feb';
+      var accent = cfg.accentColor || '#0b1f3a';
+      css.textContent = css.textContent.replace(/var\(--ac-primary\)/g, primary).replace(/var\(--ac-accent\)/g, accent);
+      if (cfg.position === 'right') wrap.classList.add('right');
+      var label = fab.querySelector('.ac-fab-label');
+      if (label) label.textContent = cfg.buttonLabel || 'تحدث معنا';
+      render();
+      if (cfg.position === 'right') panel.style.left = 'auto';
+    })
+    .catch(function () {});
+})();

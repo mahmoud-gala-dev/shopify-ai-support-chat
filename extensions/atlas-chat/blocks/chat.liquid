@@ -1,0 +1,20 @@
+{% if block.settings.enabled %}
+  <div id="atlas-chat-root" data-shop="{{ shop.permanent_domain }}"></div>
+  <script
+    src="{{ block.settings.app_url }}/widget.js"
+    data-shop="{{ shop.permanent_domain }}"
+    data-atlas-chat
+    defer
+  ></script>
+{% endif %}
+
+{% schema %}
+{
+  "name": "Atlas Chat",
+  "target": "body",
+  "settings": [
+    { "type": "checkbox", "id": "enabled", "label": "تشغيل المساعد الذكي", "default": true },
+    { "type": "text", "id": "app_url", "label": "رابط التطبيق", "info": "متسجل تلقائيًا — غيّره فقط لو الرابط اتغير." , "default": "https://atlas-chat.mr-bean-mg22.workers.dev" }
+  ]
+}
+{% endschema %}
