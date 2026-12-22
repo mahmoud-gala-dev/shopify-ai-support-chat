@@ -4,7 +4,7 @@
 import ADMIN_HTML from './admin.html';
 import WIDGET_JS from './widget.txt';
 import { CORS, corsPreflight, decodeSessionShop, hmacB64, html, js, json, nowIso, normalizeShop, randomId, rateLimit, safeEqual, uuid, verifySessionToken } from './lib.js';
-import { authUrl, creds, exchangeCode, exchangeSessionToken, getShop, getToken, markUninstalled, registerWebhooks, saveShop, shopInfo, verifyWebhook } from './shopify.js';
+import { API_VERSION, authUrl, creds, exchangeCode, exchangeSessionToken, getShop, getToken, markUninstalled, registerWebhooks, saveShop, shopInfo, verifyWebhook } from './shopify.js';
 import { DEFAULT_SETTINGS, addKey, deleteKey, getSettings, listKeys, maskKey, saveSettings, setKeyActive } from './settings.js';
 import { geminiCall, listModels, runChat, synthesize, transcribe } from './gemini.js';
 
@@ -46,6 +46,7 @@ export default {
       if (path.startsWith('/api/admin/')) return handleAdmin(request, env, url);
       if (path === '/api/bootstrap') return handleBootstrap(env, url);
       if (path === '/api/chat') return handleChat(request, env);
+      if (path === '/theme-install') return handleThemeInstall(request, env, url);
       if (path === '/api/tts') return handleTts(request, env);
       if (path === '/api/stt') return handleStt(request, env);
 
@@ -258,39 +259,8 @@ async function handleAdmin(request, env, url) {
   }
 
   if (path === 'install-widget' && method === 'POST') {
-    // Dev/test helper: inject the widget script into the live theme (theme app extension is the production path).
-    const token = await getToken(env, shop);
-    if (!token) return json({ ok: false, error: 'no_token' }, 400);
-    const gql = async (query, variables) => {
-      const r = await fetch(`https://${shop}/admin/api/2026-10/graphql.json`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-shopify-access-token': token },
-        body: JSON.stringify({ query, variables }),
-      });
-      const d = await r.json();
-      if (d.errors) throw new Error(JSON.stringify(d.errors).slice(0, 200));
-      return d.data;
-    };
-    const themes = await gql(`query { themes(first: 10) { nodes { id name role } } }`);
-    const main = (themes.themes.nodes || []).find((t) => t.role === 'MAIN');
-    if (!main) return json({ ok: false, error: 'no_main_theme' }, 400);
-    const themeId = main.id;
-    const snippet = `<script src="${env.SHOPIFY_APP_URL}/widget.js" data-shop="{{ shop.permanent_domain }}" defer></script>`;
-    await gql(`mutation($id: ID!, $files: [OnlineStoreThemeFilesUpsertFileInput!]!) {
-        themeFilesUpsert(themeId: $id, files: $files) { upsertedThemeFiles { filename } userErrors { field message } }
-      }`, { id: themeId, files: [{ filename: 'snippets/atlas-chat-widget.liquid', body: { type: 'TEXT', value: snippet } }] });
-    const layout = await gql(`query($id: ID!) { theme(id: $id) { files(filenames: ["layout/theme.liquid"], first: 1) { nodes { filename body { ... on OnlineStoreThemeFileBodyText { content } } } } } }`, { id: themeId });
-    const node = ((layout.theme.files.nodes || [])[0]);
-    let content = node && node.body && node.body.content ? node.body.content : '';
-    if (!content) return json({ ok: false, error: 'layout_missing' }, 400);
-    if (!content.includes('atlas-chat-widget')) {
-      if (content.includes('</body>')) content = content.replace('</body>', `{% render 'atlas-chat-widget' %}\n</body>`);
-      else content = content + `\n{% render 'atlas-chat-widget' %}`;
-      await gql(`mutation($id: ID!, $files: [OnlineStoreThemeFilesUpsertFileInput!]!) {
-          themeFilesUpsert(themeId: $id, files: $files) { upsertedThemeFiles { filename } userErrors { field message } }
-        }`, { id: themeId, files: [{ filename: 'layout/theme.liquid', body: { type: 'TEXT', value: content } }] });
-    }
-    return json({ ok: true, theme: main.name });
+    const res = await installWidget(env, shop);
+    return json(res.body, res.status || 200);
   }
 
   if (path === 'models' && method === 'POST') {
@@ -392,6 +362,66 @@ async function handleStt(request, env) {
   if (!body.audio) return json({ error: 'no_audio' }, 400);
   const res = await transcribe(env, shop, settings, body.audio, body.mime);
   return json(res);
+}
+
+
+// ---------- theme injection (works without Shopify CLI / theme app extension) ----------
+
+export async function installWidget(env, shop) {
+  const token = await getToken(env, shop);
+  if (!token) return { status: 400, body: { ok: false, error: 'no_token' } };
+  const gql = async (query, variables) => {
+    const r = await fetch(`https://${shop}/admin/api/${API_VERSION}/graphql.json`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-shopify-access-token': token },
+      body: JSON.stringify({ query, variables }),
+    });
+    const d = await r.json();
+    if (d.errors) throw new Error(JSON.stringify(d.errors).slice(0, 300));
+    return d.data;
+  };
+  const themes = await gql(`query { themes(first: 20) { nodes { id name role } } }`);
+  const main = (themes.themes.nodes || []).find((t) => t.role === 'MAIN');
+  if (!main) return { status: 400, body: { ok: false, error: 'no_main_theme' } };
+  const themeId = main.id;
+  const snippet = `<script src="${env.SHOPIFY_APP_URL}/widget.js" data-shop="{{ shop.permanent_domain }}" defer></script>`;
+  const upsert = async (files) => {
+    const d = await gql(`mutation($id: ID!, $files: [OnlineStoreThemeFilesUpsertFileInput!]!) {
+        themeFilesUpsert(themeId: $id, files: $files) { upsertedThemeFiles { filename } userErrors { field message } }
+      }`, { id: themeId, files });
+    return (d.themeFilesUpsert.userErrors || []);
+  };
+  const e1 = await upsert([{ filename: 'snippets/atlas-chat-widget.liquid', body: { type: 'TEXT', value: snippet } }]);
+  if (e1.length) return { status: 400, body: { ok: false, error: 'snippet_failed', detail: e1 } };
+  const layout = await gql(`query($id: ID!) { theme(id: $id) { files(filenames: ["layout/theme.liquid"], first: 1) { nodes { filename body { ... on OnlineStoreThemeFileBodyText { content } } } } } }`, { id: themeId });
+  const node = ((layout.theme.files.nodes || [])[0]);
+  let content = node && node.body && node.body.content ? node.body.content : '';
+  if (!content) return { status: 400, body: { ok: false, error: 'layout_missing' } };
+  let injected = false;
+  if (!content.includes('atlas-chat-widget')) {
+    const tag = `{% render 'atlas-chat-widget' %}`;
+    content = content.includes('</body>') ? content.replace('</body>', `${tag}\n</body>`) : `${content}\n${tag}`;
+    const e2 = await upsert([{ filename: 'layout/theme.liquid', body: { type: 'TEXT', value: content } }]);
+    if (e2.length) return { status: 400, body: { ok: false, error: 'layout_failed', detail: e2 } };
+    injected = true;
+  }
+  return { status: 200, body: { ok: true, theme: main.name, themeId, injected } };
+}
+
+async function handleThemeInstall(request, env, url) {
+  if (request.method !== 'POST') return json({ error: 'method' }, 405);
+  const token = request.headers.get('x-setup-token') || '';
+  if (!env.SETUP_TOKEN || !safeEqual(token, env.SETUP_TOKEN)) return json({ error: 'forbidden' }, 403);
+  const shop = normalizeShop(url.searchParams.get('shop'));
+  if (!shop) return json({ error: 'shop_required' }, 400);
+  try {
+    const res = await installWidget(env, shop);
+    return json(res.body, res.status || 200);
+  } catch (e) {
+    const msg = String(e && e.message ? e.message : e).slice(0, 300);
+    const scope = /access denied for themes/i.test(msg);
+    return json({ ok: false, error: scope ? 'missing_themes_scope' : msg, detail: msg, hint: scope ? 'add read_themes,write_themes to the app and reinstall' : undefined }, 400);
+  }
 }
 
 // ---------- pages ----------
